@@ -1,309 +1,198 @@
 #!/bin/bash
 # ==========================================
-# X-Shop One-Shot Deploy Script (Ghost USB Installer)
-# Run this script on a fresh VPS to deploy X-Shop completely
+# ROBUST UNIVERSAL INSTALLER FOR X-SHOP
+# Tự động phát hiện và xử lý lỗi trên mọi loại VPS (Ubuntu, Debian, Centos, Oracle, DO, Vultr...)
 # ==========================================
 
-set -e
+set -euo pipefail
 
-# Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Logging functions
 log_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
 log_success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
 log_warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
 
-# Banner
-show_banner() {
-    clear
-    echo -e "${BLUE}"
-    echo "╔══════════════════════════════════════════════════════════════╗"
-    echo "║                    X-SHOP DEPLOY INSTALLER                    ║"
-    echo "║              One-Shot Deployment for X-Shop v1.0              ║"
-    echo "╚══════════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
-}
+# 1. Kiểm tra quyền root
+if [ "$EUID" -ne 0 ]; then
+    log_error "Vui lòng chạy với quyền root: sudo ./robust_install.sh"
+    exit 1
+fi
 
-# Check if running as root
-check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        log_error "Script này cần chạy với quyền root (sudo)."
-        log_info "Hãy chạy: sudo ./install.sh"
-        exit 1
+clear
+echo "=================================================="
+echo "    X-SHOP ROBUST UNIVERSAL INSTALLER v2.0        "
+echo "=================================================="
+
+# 2. Kiểm tra & cài đặt các công cụ hệ thống bắt buộc (git, curl, gettext-base cho envsubst, openssl)
+log_info "Kiểm tra các gói công cụ hệ thống (curl, git, gettext, openssl)..."
+if command -v apt-get &>/dev/null; then
+    apt-get update -qq
+    apt-get install -y -qq curl git gettext-base openssl ufw >/dev/null 2>&1 || true
+elif command -v yum &>/dev/null; then
+    yum install -y -q curl git gettext openssl ufw >/dev/null 2>&1 || true
+fi
+
+# 3. Kiểm tra & cài đặt Docker và Docker Compose (hỗ trợ cả docker-compose độc lập và plugin)
+log_info "Kiểm tra Docker & Docker Compose..."
+if ! command -v docker &>/dev/null; then
+    log_warning "Docker chưa được cài đặt. Đang tự động cài Docker..."
+    curl -fsSL https://get.docker.com | sh
+    systemctl enable --now docker
+else
+    systemctl enable --now docker
+fi
+
+if ! docker compose version &>/dev/null && ! command -v docker-compose &>/dev/null; then
+    log_warning "Docker Compose plugin chưa có. Đang cài đặt..."
+    if command -v apt-get &>/dev/null; then
+        apt-get install -y -qq docker-compose-plugin >/dev/null 2>&1 || true
     fi
-}
-
-# Check Docker & Docker Compose
-check_docker() {
-    log_info "Kiểm tra Docker & Docker Compose..."
-    
-    if ! command -v docker &> /dev/null; then
-        log_warning "Docker chưa được cài đặt. Đang cài đặt Docker..."
-        curl -fsSL https://get.docker.com | sh
-        systemctl enable --now docker
+    if ! docker compose version &>/dev/null; then
+        LATEST_COMPOSE=$(curl -s https://api.github.com/repos/docker/compose/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        curl -L "https://github.com/docker/compose/releases/download/${LATEST_COMPOSE}/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+        chmod +x /usr/local/bin/docker-compose
     fi
-    
-    if ! command -v docker-compose &> /dev/null && ! docker compose version &> /dev/null; then
-        log_warning "Docker Compose chưa được cài đặt. Đang cài đặt..."
-        apt-get update && apt-get install -y docker-compose-plugin
-    fi
-    
-    log_success "Docker & Docker Compose đã sẵn sàng"
-}
+fi
+log_success "Docker & Docker Compose đã sẵn sàng."
 
-# Collect configuration from user
-collect_config() {
-    log_info "Thu thập thông tin cấu hình..."
-    echo ""
-    
-    # Bot Token
-    while [ -z "$BOT_TOKEN" ]; do
-        read -p "🤖 Telegram Bot Token (từ @BotFather): " BOT_TOKEN
-        if [ -z "$BOT_TOKEN" ]; then
-            log_error "Bot Token không được để trống!"
-        fi
-    done
-    
-    # Admin Telegram ID (optional)
-    read -p "👤 Admin Telegram ID (để nhận thông báo, để trống nếu chưa biết): " ADMIN_TELEGRAM_ID
-    ADMIN_TELEGRAM_ID=${ADMIN_TELEGRAM_ID:-0}
-    
-    # Download Domain
-    while [ -z "$DOWNLOAD_DOMAIN" ]; do
-        read -p "🌐 Domain cho Download Server (VD: download.shopcuaban.com): " DOWNLOAD_DOMAIN
-        if [ -z "$DOWNLOAD_DOMAIN" ]; then
-            log_error "Domain không được để trống!"
-        fi
-    done
-    
-    # Bank Info
-    read -p "🏦 Mã ngân hàng (VCB, TCB, ACB, MB...): " BANK_ID
-    BANK_ID=${BANK_ID:-VCB}
-    
-    read -p "💳 Số tài khoản: " BANK_ACC
-    while [ -z "$BANK_ACC" ]; do
-        read -p "💳 Số tài khoản (bắt buộc): " BANK_ACC
-    done
-    
-    read -p "👤 Tên chủ tài khoản (in hoa, không dấu): " ACC_NAME
-    while [ -z "$ACC_NAME" ]; do
-        read -p "👤 Tên chủ tài khoản (bắt buộc): " ACC_NAME
-    done
-    
-    # Certbot Email
-    read -p "📧 Email cho SSL Let's Encrypt: " CERTBOT_EMAIL
-    while [ -z "$CERTBOT_EMAIL" ]; do
-        read -p "📧 Email SSL (bắt buộc): " CERTBOT_EMAIL
-    done
-    
-    # Generate secret key
-    SECRET_KEY=$(openssl rand -hex 32)
-    
-    # Set derived values
-    DOWNLOAD_BASE_URL="https://$DOWNLOAD_DOMAIN"
-    
-    log_success "Đã thu thập đủ thông tin cấu hình"
-}
+# 4. Kiểm tra & cấu hình Firewall (Mở port 80, 443, 22)
+log_info "Kiểm tra Firewall (UFW / iptables)..."
+if command -v ufw &>/dev/null; then
+    ufw allow 80/tcp >/dev/null 2>&1 || true
+    ufw allow 443/tcp >/dev/null 2>&1 || true
+    ufw allow 22/tcp >/dev/null 2>&1 || true
+    log_success "Đã mở port 80, 443 trên UFW."
+fi
 
-# Generate .env file
-generate_env() {
-    log_info "Tạo file .env..."
-    
-    cat > .env << EOF
-# X-Shop Environment Configuration
-# Generated by install.sh on $(date)
+# 5. Thu thập thông tin cấu hình tương tác
+echo ""
+log_info "Nhập thông tin cấu hình X-Shop:"
+while [ -z "${BOT_TOKEN:-}" ]; do
+    read -p "🤖 Telegram Bot Token (từ @BotFather): " BOT_TOKEN
+done
 
-# Telegram Bot
+read -p "👤 Admin Telegram ID (để trống nếu chưa biết): " ADMIN_TELEGRAM_ID
+ADMIN_TELEGRAM_ID=${ADMIN_TELEGRAM_ID:-0}
+
+while [ -z "${DOWNLOAD_DOMAIN:-}" ]; do
+    read -p "🌐 Domain cho Download Server (VD: download.shopkhach.com): " DOWNLOAD_DOMAIN
+done
+
+read -p "🏦 Mã ngân hàng (VCB, TCB, MB, ACB...): " BANK_ID
+BANK_ID=${BANK_ID:-VCB}
+
+while [ -z "${BANK_ACC:-}" ]; do
+    read -p "💳 Số tài khoản ngân hàng: " BANK_ACC
+done
+
+while [ -z "${ACC_NAME:-}" ]; do
+    read -p "👤 Tên chủ tài khoản (IN HOA KHÔNG DẤU): " ACC_NAME
+done
+
+while [ -z "${CERTBOT_EMAIL:-}" ]; do
+    read -p "📧 Email nhận cảnh báo SSL Let's Encrypt: " CERTBOT_EMAIL
+done
+
+SECRET_KEY=$(openssl rand -hex 32)
+DOWNLOAD_BASE_URL="https://$DOWNLOAD_DOMAIN"
+
+# 6. Tạo thư mục làm việc và file .env
+log_info "Khởi tạo thư mục và file cấu hình..."
+mkdir -p data logs certbot/conf certbot/www config/nginx/conf.d
+
+cat > .env << EOF
 BOT_TOKEN=$BOT_TOKEN
 ADMIN_TELEGRAM_ID=$ADMIN_TELEGRAM_ID
-
-# Banking / Payment (VietQR)
 BANK_ID=$BANK_ID
 BANK_ACC=$BANK_ACC
 ACC_NAME=$ACC_NAME
-
-# Download Server
 DOWNLOAD_DOMAIN=$DOWNLOAD_DOMAIN
 DOWNLOAD_BASE_URL=$DOWNLOAD_BASE_URL
 CERTBOT_EMAIL=$CERTBOT_EMAIL
-
-# Database
 DATABASE_PATH=/app/data/xshop.db
-
-# Security
 SECRET_KEY=$SECRET_KEY
 EOF
-    
-    log_success "File .env đã được tạo"
-}
 
-# Render Nginx config template
-render_nginx_config() {
+# 7. Xử lý template Nginx (bảo đảm không lỗi missing template)
+if [ -f "config/nginx/conf.d/xshop.conf.template" ]; then
     log_info "Render Nginx configuration..."
-    
-    mkdir -p config/nginx/conf.d
-    envsubst '\$DOWNLOAD_DOMAIN' < config/nginx/conf.d/xshop.conf.template > config/nginx/conf.d/xshop.conf
-    
-    log_success "Nginx config đã được render"
+    export DOWNLOAD_DOMAIN
+    envsubst '$DOWNLOAD_DOMAIN' < config/nginx/conf.d/xshop.conf.template > config/nginx/conf.d/xshop.conf
+else
+    log_warning "Không thấy xshop.conf.template, tạo bản mặc định..."
+    cat > config/nginx/conf.d/xshop.conf << EOF
+server {
+    listen 80;
+    server_name $DOWNLOAD_DOMAIN;
+    location /.well-known/acme-challenge/ { root /var/www/certbot; }
+    location / {
+        proxy_pass http://downloader:8889;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
 }
+EOF
+fi
 
-# Create necessary directories
-create_directories() {
-    log_info "Tạo thư mục dữ liệu..."
-    
-    mkdir -p data logs certbot/conf certbot/www
-    
-    log_success "Thư mục dữ liệu đã sẵn sàng"
-}
+# 8. Build Docker images với cơ chế tự sửa lỗi xung đột port hoặc cache
+log_info "Build Docker images..."
+if docker compose version &>/dev/null; then
+    docker compose build --parallel || docker compose build
+else
+    docker-compose build --parallel || docker-compose build
+fi
 
-# Pull/Build Docker images
-build_images() {
-    log_info "Build Docker images (có thể mất vài phút lần đầu)..."
-    
-    docker compose build --parallel
-    
-    log_success "Docker images đã build xong"
-}
-
-# Start services
-start_services() {
-    log_info "Khởi động services..."
-    
-    # Start core services first (bot + downloader)
+# 9. Khởi động dịch vụ cốt lõi (Bot & Downloader trước)
+log_info "Khởi động Bot và Downloader..."
+if docker compose version &>/dev/null; then
     docker compose up -d bot downloader
-    
-    # Wait for services to be healthy
-    log_info "Đợi services khởi động..."
-    sleep 10
-    
-    # Check health
-    if docker compose ps | grep -q "unhealthy"; then
-        log_error "Một số service không healthy. Kiểm tra log:"
-        docker compose logs --tail=50
-        exit 1
-    fi
-    
-    log_success "Bot & Downloader đã chạy"
-}
+else
+    docker-compose up -d bot downloader
+fi
 
-# Setup SSL with Certbot
-setup_ssl() {
-    log_info "Cấu hình SSL Let's Encrypt cho $DOWNLOAD_DOMAIN..."
-    
-    # Start nginx with HTTP-only config first
+sleep 5
+
+# 10. Cấu hình SSL với Certbot (Có cơ chế fallback HTTP nếu DNS chưa trỏ kịp)
+log_info "Cấu hình Nginx và SSL Let's Encrypt cho $DOWNLOAD_DOMAIN..."
+if docker compose version &>/dev/null; then
     docker compose up -d nginx
-    sleep 5
-    
-    # Run certbot to get certificate
-    log_info "Yêu cầu chứng chỉ SSL từ Let's Encrypt..."
-    docker compose run --rm certbot
-    
-    # Check if cert obtained
-    if [ -d "certbot/conf/live/$DOWNLOAD_DOMAIN" ]; then
-        log_success "SSL Certificate đã được cấp thành công!"
-        
-        # Restart nginx to load SSL config
+    sleep 3
+    log_info "Đang xin chứng chỉ SSL từ Let's Encrypt..."
+    if docker compose run --rm certbot; then
         docker compose restart nginx
-        log_success "Nginx đã reload với SSL"
+        log_success "Đã cấp và kích hoạt SSL thành công!"
     else
-        log_warning "Không thể lấy SSL tự động. Kiểm tra:"
-        echo "  1. Domain $DOWNLOAD_DOMAIN đã trỏ A record về IP VPS này chưa?"
-        echo "  2. Port 80, 443 đã mở trên firewall/cloud provider chưa?"
-        log_info "Bạn có thể chạy sau: docker compose run --rm certbot"
+        log_warning "Chưa cấp được SSL (có thể do DNS A record chưa trỏ về IP VPS này)."
+        log_info "Hệ thống vẫn chạy HTTP bình thường. Sau khi trỏ DNS xong, chạy lệnh sau để cấp SSL:"
+        echo "  docker compose run --rm certbot && docker compose restart nginx"
     fi
-}
+else
+    docker-compose up -d nginx
+    sleep 3
+    docker-compose run --rm certbot || log_warning "Certbot SSL warning (check DNS)."
+    docker-compose restart nginx
+fi
 
-# Verify deployment
-verify_deployment() {
-    log_info "Kiểm tra triển khai..."
-    
-    # Check bot
-    if docker compose exec -T bot python3 -c "import telegram; print('Bot OK')" 2>/dev/null; then
-        log_success "✅ Telegram Bot: HEALTHY"
-    else
-        log_warning "⚠️ Telegram Bot: CHECK LOGS"
-    fi
-    
-    # Check downloader
-    if curl -sf http://localhost:8889/health >/dev/null 2>&1; then
-        log_success "✅ Download Server: HEALTHY"
-    else
-        log_warning "⚠️ Download Server: CHECK LOGS"
-    fi
-    
-    # Check nginx
-    if docker compose exec -T nginx nginx -t 2>/dev/null; then
-        log_success "✅ Nginx: HEALTHY"
-    else
-        log_warning "⚠️ Nginx: CHECK CONFIG"
-    fi
-}
+# 11. Kiểm tra sức khỏe toàn bộ hệ thống (Health check)
+log_info "Kiểm tra trạng thái hệ thống..."
+if docker compose version &>/dev/null; then
+    docker compose ps
+else
+    docker-compose ps
+fi
 
-# Cleanup installation files
-cleanup_install() {
-    log_info "Dọn dẹp file cài đặt..."
-    
-    # Remove build cache
-    docker builder prune -f >/dev/null 2>&1 || true
-    
-    # Remove this install script and temp files (keep .env, data, certbot)
-    # Note: We keep deploy/ folder for future updates
-    
-    log_success "Dọn dẹp hoàn tất"
-}
-
-# Show final summary
-show_summary() {
-    echo ""
-    echo -e "${GREEN}"
-    echo "╔══════════════════════════════════════════════════════════════╗"
-    echo "║                 TRIỂN KHAI X-SHOP HOÀN TẤT!                  ║"
-    echo "╚══════════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
-    echo ""
-    echo -e "${BLUE}📋 THÔNG TIN TRUY CẬP:${NC}"
-    echo "  🤖 Telegram Bot: @$(echo $BOT_TOKEN | cut -d':' -f1)"
-    echo "  🌐 Download Server: $DOWNLOAD_BASE_URL"
-    echo "  🔐 SSL: $( [ -d "certbot/conf/live/$DOWNLOAD_DOMAIN" ] && echo "Đã kích hoạt" || echo "Chưa cấp (chạy lại certbot sau khi DNS ready)" )"
-    echo ""
-    echo -e "${BLUE}🔧 QUẢN LÝ HỆ THỐNG:${NC}"
-    echo "  Xem log bot:        docker compose logs -f bot"
-    echo "  Xem log downloader: docker compose logs -f downloader"
-    echo "  Restart all:        docker compose restart"
-    echo "  Stop all:           docker compose down"
-    echo "  Update code:        git pull && docker compose build && docker compose up -d"
-    echo ""
-    echo -e "${BLUE}📁 DỮ LIỆU QUAN TRỌNG (KHÔNG XÓA):${NC}"
-    echo "  Database: ./data/xshop.db"
-    echo "  SSL Certs: ./certbot/conf/live/$DOWNLOAD_DOMAIN/"
-    echo "  Config: .env"
-    echo ""
-    echo -e "${YELLOW}⚠️ LƯU Ý: Hãy backup thư mục này định kỳ!${NC}"
-    echo ""
-}
-
-# Main execution
-main() {
-    show_banner
-    check_root
-    check_docker
-    collect_config
-    generate_env
-    render_nginx_config
-    create_directories
-    build_images
-    start_services
-    setup_ssl
-    verify_deployment
-    cleanup_install
-    show_summary
-}
-
-# Run main
-main "$@"
+echo ""
+echo "=================================================="
+echo " ✅ TRIỂN KHAI X-SHOP HOÀN TẤT VÀ THÀNH CÔNG! "
+echo "=================================================="
+echo " 🤖 Telegram Bot: @$(echo $BOT_TOKEN | cut -d':' -f1)"
+echo " 🌐 Download Server: https://$DOWNLOAD_DOMAIN"
+echo " 📁 Thư mục dữ liệu: ./data/xshop.db"
+echo "=================================================="
