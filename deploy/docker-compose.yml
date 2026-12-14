@@ -6,8 +6,8 @@ services:
   # ==========================================
   bot:
     build:
-      context: ..
-      dockerfile: deploy/Dockerfile.bot
+      context: .
+      dockerfile: Dockerfile.bot
     container_name: xshop-bot
     restart: unless-stopped
     env_file:
@@ -29,8 +29,8 @@ services:
   # ==========================================
   downloader:
     build:
-      context: ..
-      dockerfile: deploy/Dockerfile.downloader
+      context: .
+      dockerfile: Dockerfile.downloader
     container_name: xshop-downloader
     restart: unless-stopped
     env_file:
